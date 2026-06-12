@@ -36,6 +36,13 @@ from utils.slam_external import calc_ssim, build_rotation, prune_gaussians, dens
 
 from diff_gaussian_rasterization import GaussianRasterizer as Renderer
 
+# ========== 消融实验开关 ==========
+# 改进1：深度不确定性加权 (True=启用, False=禁用)
+ENABLE_UNCERTAINTY_WEIGHT = True
+# 改进2：边缘感知深度平滑损失 (True=启用, False=禁用)
+ENABLE_EDGE_SMOOTH = True
+# =================================
+
 
 def get_dataset(config_dict, basedir, sequence, **kwargs):
     if config_dict["dataset_name"].lower() in ["icl"]:
@@ -159,7 +166,7 @@ def initialize_params(init_pt_cld, num_frames, mean3_sq_dist, gaussian_distribut
 
 def initialize_optimizer(params, lrs_dict, tracking):
     lrs = lrs_dict
-    param_groups = [{'params': [v], 'name': k, 'lr': lrs[k]} for k, v in params.items()]
+    param_groups = [{'params': [v], 'name': k, 'lr': lrs[k]} for k, v in params.items() if k in lrs]
     if tracking:
         return torch.optim.Adam(param_groups)
     else:
@@ -246,11 +253,14 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
 
     # RGB Rendering
     rendervar['means2D'].retain_grad()
-    im, radius, _, = Renderer(raster_settings=curr_data['cam'])(**rendervar)
-    variables['means2D'] = rendervar['means2D']  # Gradient only accum from colour render for densification
+    render_output = Renderer(raster_settings=curr_data['cam'])(**rendervar)
+    im = render_output[0]
+    radius = render_output[1]
+    variables['means2D'] = rendervar['means2D']
 
     # Depth & Silhouette Rendering
-    depth_sil, _, _, = Renderer(raster_settings=curr_data['cam'])(**depth_sil_rendervar)
+    depth_sil_output = Renderer(raster_settings=curr_data['cam'])(**depth_sil_rendervar)
+    depth_sil = depth_sil_output[0]
     depth = depth_sil[0, :, :].unsqueeze(0)
     silhouette = depth_sil[1, :, :]
     presence_sil_mask = (silhouette > sil_thres)
@@ -258,7 +268,7 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
     uncertainty = depth_sq - depth**2
     uncertainty = uncertainty.detach()
 
-    # Mask with valid depth values (accounts for outlier depth values)
+    # Mask with valid depth values
     nan_mask = (~torch.isnan(depth)) & (~torch.isnan(uncertainty))
     if ignore_outlier_depth_loss:
         depth_error = torch.abs(curr_data['depth'] - depth) * (curr_data['depth'] > 0)
@@ -267,17 +277,30 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
     else:
         mask = (curr_data['depth'] > 0)
     mask = mask & nan_mask
-    # Mask with presence silhouette mask (accounts for empty space)
     if tracking and use_sil_for_loss:
         mask = mask & presence_sil_mask
 
-    # Depth loss
-    if use_l1:
-        mask = mask.detach()
-        if tracking:
-            losses['depth'] = torch.abs(curr_data['depth'] - depth)[mask].sum()
-        else:
-            losses['depth'] = torch.abs(curr_data['depth'] - depth)[mask].mean()
+    # ========== 改进1：深度不确定性加权 ==========
+    if ENABLE_UNCERTAINTY_WEIGHT:
+        depth_confidence = torch.exp(-curr_data['depth'] / 3.0)
+        depth_confidence = depth_confidence.detach()
+        
+        if use_l1:
+            mask = mask.detach()
+            weighted_depth_error = depth_confidence * torch.abs(curr_data['depth'] - depth)
+            if tracking:
+                losses['depth'] = (weighted_depth_error[mask]).sum()
+            else:
+                losses['depth'] = (weighted_depth_error[mask]).mean()
+    else:
+        # 原版代码（无深度加权）
+        if use_l1:
+            mask = mask.detach()
+            depth_error = torch.abs(curr_data['depth'] - depth)
+            if tracking:
+                losses['depth'] = (depth_error[mask]).sum()
+            else:
+                losses['depth'] = (depth_error[mask]).mean()
     
     # RGB Loss
     if tracking and (use_sil_for_loss or ignore_outlier_depth_loss):
@@ -289,8 +312,49 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
     else:
         losses['im'] = 0.8 * l1_loss_v1(im, curr_data['im']) + 0.2 * (1.0 - calc_ssim(im, curr_data['im']))
 
+    # ========== 改进2：边缘感知深度平滑损失 ==========
+    if ENABLE_EDGE_SMOOTH and mapping and not tracking:
+        # Sobel 算子
+        sobel_x = torch.tensor([[-1,0,1],[-2,0,2],[-1,0,1]], device=im.device).float().view(1,1,3,3)
+        sobel_y = torch.tensor([[-1,-2,-1],[0,0,0],[1,2,1]], device=im.device).float().view(1,1,3,3)
+        
+        # 将 RGB 转为灰度图
+        gray = 0.2989 * curr_data['im'][0] + 0.5870 * curr_data['im'][1] + 0.1140 * curr_data['im'][2]
+        gray = gray.unsqueeze(0).unsqueeze(0)  # [1, 1, H, W]
+        
+        # 计算边缘强度
+        grad_x = F.conv2d(gray, sobel_x, padding=1)
+        grad_y = F.conv2d(gray, sobel_y, padding=1)
+        edge_strength = torch.abs(grad_x) + torch.abs(grad_y)  # [1, 1, H, W]
+        
+        # 边缘权重
+        edge_weight = torch.exp(-edge_strength * 10.0)
+        edge_weight = edge_weight.detach()  # [1, 1, H, W]
+        
+        # 计算深度图的梯度 (depth: [1, H, W])
+        depth_grad_x = torch.abs(depth[:, :, 1:] - depth[:, :, :-1])  # [1, H, W-1]
+        depth_grad_y = torch.abs(depth[:, 1:, :] - depth[:, :-1, :])  # [1, H-1, W]
+        
+        # 添加通道维度
+        depth_grad_x = depth_grad_x.unsqueeze(1)  # [1, 1, H, W-1]
+        depth_grad_y = depth_grad_y.unsqueeze(1)  # [1, 1, H-1, W]
+        
+        # 调整 edge_weight 尺寸
+        edge_weight_x = edge_weight[:, :, :, :-1]  # [1, 1, H, W-1]
+        edge_weight_y = edge_weight[:, :, :-1, :]  # [1, 1, H-1, W]
+        
+        loss_smooth_x = (edge_weight_x * depth_grad_x).mean()
+        loss_smooth_y = (edge_weight_y * depth_grad_y).mean()
+        loss_smooth = (loss_smooth_x + loss_smooth_y) * 0.05
+        
+        losses['smooth'] = loss_smooth
+
     # Visualize the Diff Images
     if tracking and visualize_tracking_loss:
+        if not (tracking and (use_sil_for_loss or ignore_outlier_depth_loss)):
+            color_mask = torch.tile(mask, (3, 1, 1))
+            color_mask = color_mask.detach()
+        
         fig, ax = plt.subplots(2, 4, figsize=(12, 6))
         weighted_render_im = im * color_mask
         weighted_im = curr_data['im'] * color_mask
@@ -316,13 +380,10 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
         ax[0, 3].set_title("Silhouette Mask")
         ax[1, 3].imshow(mask[0].detach().cpu(), cmap="gray")
         ax[1, 3].set_title("Loss Mask")
-        # Turn off axis
         for i in range(2):
             for j in range(4):
                 ax[i, j].axis('off')
-        # Set Title
         fig.suptitle(f"Tracking Iteration: {tracking_iteration}", fontsize=16)
-        # Figure Tight Layout
         fig.tight_layout()
         os.makedirs(plot_dir, exist_ok=True)
         plt.savefig(os.path.join(plot_dir, f"tmp.png"), bbox_inches='tight')
@@ -330,13 +391,12 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
         plot_img = cv2.imread(os.path.join(plot_dir, f"tmp.png"))
         cv2.imshow('Diff Images', plot_img)
         cv2.waitKey(1)
-        ## Save Tracking Loss Viz
-        # save_plot_dir = os.path.join(plot_dir, f"tracking_%04d" % iter_time_idx)
-        # os.makedirs(save_plot_dir, exist_ok=True)
-        # plt.savefig(os.path.join(save_plot_dir, f"%04d.png" % tracking_iteration), bbox_inches='tight')
-        # plt.close()
 
-    weighted_losses = {k: v * loss_weights[k] for k, v in losses.items()}
+    # 加权损失
+    weighted_losses = {k: v * loss_weights[k] for k, v in losses.items() if k in loss_weights}
+    if 'smooth' in losses and 'smooth' not in loss_weights:
+        weighted_losses['smooth'] = losses['smooth'] * 0.05
+    
     loss = sum(weighted_losses.values())
 
     seen = radius > 0
@@ -381,7 +441,8 @@ def add_new_gaussians(params, variables, curr_data, sil_thres,
     transformed_gaussians = transform_to_frame(params, time_idx, gaussians_grad=False, camera_grad=False)
     depth_sil_rendervar = transformed_params2depthplussilhouette(params, curr_data['w2c'],
                                                                  transformed_gaussians)
-    depth_sil, _, _, = Renderer(raster_settings=curr_data['cam'])(**depth_sil_rendervar)
+    depth_sil_output = Renderer(raster_settings=curr_data['cam'])(**depth_sil_rendervar)
+    depth_sil = depth_sil_output[0]
     silhouette = depth_sil[1, :, :]
     non_presence_sil_mask = (silhouette < sil_thres)
     # Check for new foreground objects by using GT depth
@@ -462,6 +523,9 @@ def rgbd_slam(config: dict):
         config['tracking']['visualize_tracking_loss'] = False
     if "gaussian_distribution" not in config:
         config['gaussian_distribution'] = "isotropic"
+    
+    # 打印消融实验配置
+    print(f"Ablation Settings: ENABLE_UNCERTAINTY_WEIGHT={ENABLE_UNCERTAINTY_WEIGHT}, ENABLE_EDGE_SMOOTH={ENABLE_EDGE_SMOOTH}")
     print(f"{config}")
 
     # Create Output Directories
@@ -606,15 +670,30 @@ def rgbd_slam(config: dict):
         checkpoint_time_idx = config['checkpoint_time_idx']
         print(f"Loading Checkpoint for Frame {checkpoint_time_idx}")
         ckpt_path = os.path.join(config['workdir'], config['run_name'], f"params{checkpoint_time_idx}.npz")
+        if not os.path.exists(ckpt_path):
+                        # Try with .npy extension
+            ckpt_path = os.path.join(config['workdir'], config['run_name'], f"params{checkpoint_time_idx}.npy")
+        if not os.path.exists(ckpt_path):
+            # Try without number
+            ckpt_path = os.path.join(config['workdir'], config['run_name'], f"params.npz")
+        if not os.path.exists(ckpt_path):
+            raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
+        
         params = dict(np.load(ckpt_path, allow_pickle=True))
         params = {k: torch.tensor(params[k]).cuda().float().requires_grad_(True) for k in params.keys()}
         variables['max_2D_radius'] = torch.zeros(params['means3D'].shape[0]).cuda().float()
         variables['means2D_gradient_accum'] = torch.zeros(params['means3D'].shape[0]).cuda().float()
         variables['denom'] = torch.zeros(params['means3D'].shape[0]).cuda().float()
         variables['timestep'] = torch.zeros(params['means3D'].shape[0]).cuda().float()
-        # Load the keyframe time idx list
-        keyframe_time_indices = np.load(os.path.join(config['workdir'], config['run_name'], f"keyframe_time_indices{checkpoint_time_idx}.npy"))
-        keyframe_time_indices = keyframe_time_indices.tolist()
+        
+        # Load the keyframe time idx list if exists, otherwise create empty
+        keyframe_path = os.path.join(config['workdir'], config['run_name'], f"keyframe_time_indices{checkpoint_time_idx}.npy")
+        if os.path.exists(keyframe_path):
+            keyframe_time_indices = np.load(keyframe_path).tolist()
+        else:
+            keyframe_time_indices = []
+            print(f"Warning: keyframe_time_indices file not found, using empty list")
+        
         # Update the ground truth poses list
         for time_idx in range(checkpoint_time_idx):
             # Load RGBD frames incrementally instead of all frames
@@ -638,7 +717,7 @@ def rgbd_slam(config: dict):
                 keyframe_list.append(curr_keyframe)
     else:
         checkpoint_time_idx = 0
-    
+
     # Iterate over Scan
     for time_idx in tqdm(range(checkpoint_time_idx, num_frames)):
         # Load RGBD frames incrementally instead of all frames
@@ -988,6 +1067,7 @@ def rgbd_slam(config: dict):
     # Close WandB Run
     if config['use_wandb']:
         wandb.finish()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
